@@ -1,0 +1,8 @@
+.git
+.github
+.env
+data
+venv
+__pycache__
+*.pyc
+HANDOFF.txt
