@@ -2309,7 +2309,7 @@ _envio_data = {"ledger": [], "lines": [], "at": 0.0, "error": ""}
 def _envio_refresh():
     """Reads the two portal reports by itself: the weekly invoices (Payment Ledger) and the line-by-line statement
     (Payment Details) for every billing week. Failures keep the last good data and record the reason."""
-    acct = TCS_ACCOUNT_NO or "MGEC23077"
+    acct = TCS_ACCOUNT_NO or TCS_CUSTOMER_NO  # the account comes only from the settings: no account number is kept in the code
     try:
         ledger = _envio_post("/Report/CustomerLedgerDetailPopup", {"AccountNo": acct})
         if not isinstance(ledger, list):
@@ -2548,7 +2548,7 @@ def envio_test():
     if not ORDERS_PAGE_KEY or not hmac.compare_digest(request.args.get("key", ""), ORDERS_PAGE_KEY):
         abort(401)
     try:
-        acct = request.args.get("account") or TCS_ACCOUNT_NO or "MGEC23077"
+        acct = request.args.get("account") or TCS_ACCOUNT_NO or TCS_CUSTOMER_NO
         p = _envio_periods(acct)
         periods = [x.get("ID") for x in (p.get("PaymentPeriod") or [])]
         out = {"ok": True, "account": acct, "weekly_periods": periods,
