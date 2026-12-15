@@ -13,5 +13,4 @@ docker image prune -f >/dev/null 2>&1 || true
 echo
 docker compose ps
 echo
-DOMAIN_VAL="$(grep -E '^DOMAIN=' .env | head -1 | cut -d= -f2-)"
-echo "Check:  https://${DOMAIN_VAL}/health   (first time may need ~1 minute for the https certificate)"
+echo "Check:  curl http://127.0.0.1:8000/health   (on this server), then <APP_BASE_URL>/health from outside"

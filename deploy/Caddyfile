@@ -1,9 +1,0 @@
-{$DOMAIN} {
-	encode gzip
-	reverse_proxy app:8000 {
-		# the report page can take a while to build the first time
-		transport http {
-			response_header_timeout 120s
-		}
-	}
-}

@@ -6,6 +6,10 @@ services:
     environment:
       # where the small state files live (kept on the VPS disk, survive restarts and updates)
       PROCESSED_ORDERS_FILE: /data/processed_orders.json
+    # Only this server can reach it (127.0.0.1). The https address (tcs.averixa.pk) comes from the
+    # Caddy that already runs on the VPS for the shops, which forwards to this port.
+    ports:
+      - "127.0.0.1:8000:8000"
     volumes:
       - ./data:/data
     healthcheck:
@@ -13,23 +17,3 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
-
-  # Caddy gives the site https by itself (free certificate, renews itself).
-  caddy:
-    image: caddy:2
-    restart: unless-stopped
-    ports:
-      - "80:80"
-      - "443:443"
-    environment:
-      DOMAIN: ${DOMAIN}
-    volumes:
-      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy_data:/data
-      - caddy_config:/config
-    depends_on:
-      - app
-
-volumes:
-  caddy_data:
-  caddy_config:
