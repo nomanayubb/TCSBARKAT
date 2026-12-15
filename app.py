@@ -1157,10 +1157,9 @@ _order_products = {}  # order name -> "Product x 2 + Other x 1", filled whenever
 SHOPIFY_MAX_ORDERS = int(os.environ.get("SHOPIFY_MAX_ORDERS", "1500"))
 
 
-def _shopify_orders_since(since_iso: str, fields: str, max_orders: int = SHOPIFY_MAX_ORDERS) -> list:
-    """All orders created since a moment, following Shopify's pages (250 each)."""
+def _shopify_orders_page_through(params: dict, max_orders: int) -> list:
+    """Follows Shopify's pages (250 each) for one query, newest first, and fills the order name -> product / total / phone maps."""
     out, url = [], f"{SHOPIFY_BASE}/orders.json"
-    params = {"status": "any", "limit": 250, "created_at_min": since_iso, "fields": fields}
     while url and len(out) < max_orders:
         r = requests.get(url, headers=shopify_headers(), params=params, timeout=(10, 30))
         r.raise_for_status()
@@ -1180,6 +1179,56 @@ def _shopify_orders_since(since_iso: str, fields: str, max_orders: int = SHOPIFY
         if o.get("name") and o.get("line_items") is not None:
             _order_items[o["name"]] = [(str(li.get("title")), int(li.get("quantity") or 1)) for li in o["line_items"]]
     return out
+
+
+# Orders already read are kept, so a report only asks Shopify for the orders that are new or changed since the last read
+# (a full read of thousands of orders on every refresh is what would make a busy shop slow). A full read is repeated
+# every ORDERS_FULL_RESYNC_SECONDS to pick up anything deleted, and whenever a wider period or other fields are asked for.
+ORDERS_FULL_RESYNC_SECONDS = int(os.environ.get("ORDERS_FULL_RESYNC_SECONDS", "21600"))
+_orders_store = {"by_id": {}, "fields": None, "since": None, "synced_at": 0.0, "full_at": 0.0}
+_orders_sync_lock = threading.Lock()
+
+
+def _iso_ts(text) -> float:
+    try:
+        return datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return 0.0
+
+
+def _compact_order(o: dict) -> dict:
+    """What is kept in memory per order: the maps above already hold the product list, total and phone."""
+    c = dict(o)
+    if c.get("line_items") is not None:
+        c["line_items"] = [{"title": li.get("title"), "quantity": li.get("quantity")} for li in c["line_items"]]
+    if "shipping_address" in c:
+        c["shipping_address"] = {"phone": (c["shipping_address"] or {}).get("phone")}
+    return c
+
+
+def _shopify_orders_since(since_iso: str, fields: str, max_orders: int = SHOPIFY_MAX_ORDERS) -> list:
+    """All orders created since a moment, newest first (at most max_orders)."""
+    want = ",".join(dict.fromkeys(["id", "updated_at"] + fields.split(",")))
+    since_ts = _iso_ts(since_iso)
+    with _orders_sync_lock:
+        st = _orders_store
+        now = time.time()
+        usable = (st["fields"] == want and st["since"] is not None and st["since"] <= since_ts
+                  and now - st["full_at"] < ORDERS_FULL_RESYNC_SECONDS)
+        if usable:
+            # only what changed since the last read (10 minutes of overlap so nothing slips through)
+            back = datetime.fromtimestamp(st["synced_at"] - 600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            fresh = _shopify_orders_page_through({"status": "any", "limit": 250, "updated_at_min": back, "fields": want}, 100000)
+            for o in fresh:
+                st["by_id"][o.get("id")] = _compact_order(o)
+        else:
+            fresh = _shopify_orders_page_through({"status": "any", "limit": 250, "created_at_min": since_iso, "fields": want}, max_orders)
+            # when the cap cut the list, the newest max_orders are what a read returns anyway, so the store still serves this period
+            st.update(by_id={o.get("id"): _compact_order(o) for o in fresh}, fields=want, full_at=now, since=since_ts)
+        st["synced_at"] = now
+        rows = [o for o in st["by_id"].values() if _iso_ts(o.get("created_at")) >= since_ts]
+    rows.sort(key=lambda o: _iso_ts(o.get("created_at")), reverse=True)
+    return rows[:max_orders]
 
 
 _loadsheet_cache = {}
