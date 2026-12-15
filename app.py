@@ -3117,6 +3117,8 @@ def _start_background_work_once():
 
 import extras  # extra tools page, change bell: kept in their own file
 extras.register(app, sys.modules[__name__])
+import accounts  # several TCS accounts + cost centres for the admin panel (part 1: list and selection only)
+accounts.register(app, sys.modules[__name__])
 
 
 if __name__ == "__main__":
