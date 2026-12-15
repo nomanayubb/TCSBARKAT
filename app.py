@@ -2321,19 +2321,23 @@ _ENVIO_COLS = ["id", "ConsignmentNumber", "CustomerReference", "BookingDate", "C
                "ADDWHIT", "PrePayable", "BalPayable"]
 
 
-def _envio_login():
-    """Signs in to the Envio portal the way the login page does (anti-forgery token + username + password)."""
-    if time.time() < _envio.get("fail_until", 0):
+def _envio_login(slot=None, creds=None):
+    """Signs in to the Envio portal the way the login page does (anti-forgery token + username + password).
+    slot/creds are only given for the extra accounts; Account 1 uses the original ones."""
+    slot = _envio if slot is None else slot
+    if time.time() < slot.get("fail_until", 0):
         raise RuntimeError("Envio sign-in is paused for a few minutes after a failed attempt")
     try:
-        return _envio_login_now()
+        return _envio_login_now(slot, creds)
     except Exception:
-        _envio["fail_until"] = time.time() + 300  # repeated wrong sign-ins could lock the account
+        slot["fail_until"] = time.time() + 300  # repeated wrong sign-ins could lock the account
         raise
 
 
-def _envio_login_now():
-    if not (ENVIO_USERNAME and ENVIO_PASSWORD):
+def _envio_login_now(slot=None, creds=None):
+    slot = _envio if slot is None else slot
+    user, pwd = creds or (ENVIO_USERNAME, ENVIO_PASSWORD)
+    if not (user and pwd):
         raise RuntimeError("ENVIO_USERNAME / ENVIO_PASSWORD (or TCS_USERNAME / TCS_PASSWORD) are not set")
     sess = requests.Session()
     sess.headers.update({"User-Agent": "Mozilla/5.0 (compatible; TCS-report/1.0)"})
@@ -2343,19 +2347,21 @@ def _envio_login_now():
     if not m:
         raise RuntimeError("Envio login page has no anti-forgery token")
     r = sess.post(f"{ENVIO_BASE}/UserAccount/Login",
-                  data={"__RequestVerificationToken": m.group(1), "UserName": ENVIO_USERNAME,
-                        "Password": ENVIO_PASSWORD, "RememberMe": "false"},
+                  data={"__RequestVerificationToken": m.group(1), "UserName": user,
+                        "Password": pwd, "RememberMe": "false"},
                   timeout=(10, 30), allow_redirects=True)
     if "/UserAccount/Login" in r.url or "login-username" in r.text:
         raise RuntimeError("Envio login was not accepted (wrong username/password for the portal, or extra verification)")
-    _envio.update(session=sess, at=time.time(), error="")
+    slot.update(session=sess, at=time.time(), error="")
     return sess
 
 
-def _envio_post(path: str, data: dict) -> dict:
-    with _envio_lock:
+def _envio_post(path: str, data: dict, ctx=None) -> dict:
+    """ctx = the extra account's context (see _envio_ctx); None = Account 1, exactly as before."""
+    slot, lock, creds = (_envio, _envio_lock, None) if ctx is None else (ctx["slot"], ctx["lock"], ctx["creds"])
+    with lock:
         for attempt in (1, 2):
-            sess = _envio["session"] if (_envio["session"] and time.time() - _envio["at"] < 1500) else _envio_login()
+            sess = slot["session"] if (slot["session"] and time.time() - slot["at"] < 1500) else _envio_login(slot, creds)
             r = sess.post(f"{ENVIO_BASE}{path}", data=data, timeout=(10, 60),
                           headers={"X-Requested-With": "XMLHttpRequest"})
             try:
@@ -2363,17 +2369,17 @@ def _envio_post(path: str, data: dict) -> dict:
             except ValueError:
                 body = None
             if body is not None and not (isinstance(body, dict) and body.get("Error") == "SessionExpired"):
-                _envio["at"] = time.time()
+                slot["at"] = time.time()
                 return body
-            _envio["session"] = None  # expired: sign in again once
+            slot["session"] = None  # expired: sign in again once
         raise RuntimeError("Envio session could not be refreshed")
 
 
-def _envio_periods(account: str) -> dict:
-    return _envio_post("/PaymentDetail/BindPaymentPeriod", {"AccountNo": account})
+def _envio_periods(account: str, ctx=None) -> dict:
+    return _envio_post("/PaymentDetail/BindPaymentPeriod", {"AccountNo": account}, ctx)
 
 
-def _envio_rows(account: str, period: str, monthly: bool = False) -> list:
+def _envio_rows(account: str, period: str, monthly: bool = False, ctx=None) -> list:
     data = {"draw": "1", "start": "0", "length": "1000", "search[value]": "", "search[regex]": "false",
             "AccountNo": account, "PaymentPeriod": period, "isMonthWise": "true" if monthly else "false",
             "Status": "ALL", "Consignment": ""}
@@ -2381,32 +2387,34 @@ def _envio_rows(account: str, period: str, monthly: bool = False) -> list:
         data.update({f"columns[{i}][data]": c, f"columns[{i}][name]": "", f"columns[{i}][searchable]": "true",
                      f"columns[{i}][orderable]": "false", f"columns[{i}][search][value]": "",
                      f"columns[{i}][search][regex]": "false"})
-    return (_envio_post("/PaymentDetail/GetPaymentDetails", data) or {}).get("data") or []
+    return (_envio_post("/PaymentDetail/GetPaymentDetails", data, ctx) or {}).get("data") or []
 
 
 _envio_data = {"ledger": [], "lines": [], "at": 0.0, "error": ""}
 
 
-def _envio_refresh():
+def _envio_refresh(ctx=None):
     """Reads the two portal reports by itself: the weekly invoices (Payment Ledger) and the line-by-line statement
-    (Payment Details) for every billing week. Failures keep the last good data and record the reason."""
-    acct = TCS_ACCOUNT_NO or TCS_CUSTOMER_NO  # the account comes only from the settings: no account number is kept in the code
+    (Payment Details) for every billing week. Failures keep the last good data and record the reason.
+    ctx = an extra account (see _envio_ctx); None = Account 1, exactly as before."""
+    data = _envio_data if ctx is None else ctx["data"]
+    acct = (TCS_ACCOUNT_NO or TCS_CUSTOMER_NO) if ctx is None else ctx["account_no"]  # the account comes only from the settings: no account number is kept in the code
     try:
-        ledger = _envio_post("/Report/CustomerLedgerDetailPopup", {"AccountNo": acct})
+        ledger = _envio_post("/Report/CustomerLedgerDetailPopup", {"AccountNo": acct}, ctx)
         if not isinstance(ledger, list):
             raise RuntimeError("unexpected ledger answer")
         lines = []
-        weeks = [w["ID"] for w in ((_envio_periods(acct).get("PaymentPeriod")) or [])]
+        weeks = [w["ID"] for w in ((_envio_periods(acct, ctx).get("PaymentPeriod")) or [])]
         # the invoice list can show a week before the portal's period drop-down lists it: ask for that week's lines anyway
         weeks += [v["BILLING_WEEK"] for v in ledger if v.get("BILLING_WEEK") and v["BILLING_WEEK"] not in weeks]
         for w in weeks:
-            for r in _envio_rows(acct, w):
+            for r in _envio_rows(acct, w, ctx=ctx):
                 r = dict(r)
                 r["_week"] = w
                 lines.append(r)
-        prev = {v["BILLING_WEEK"]: v for v in (_envio_data.get("ledger") or [])}
-        _envio_data.update(ledger=ledger, lines=lines, at=time.time(), error="")
-        if prev:  # tell the live feed when TCS issues a report or pays one
+        prev = {v["BILLING_WEEK"]: v for v in (data.get("ledger") or [])}
+        data.update(ledger=ledger, lines=lines, at=time.time(), error="")
+        if prev and ctx is None:  # tell the live feed when TCS issues a report or pays one
             for v in ledger:
                 old = prev.get(v["BILLING_WEEK"])
                 msg = ""
@@ -2421,14 +2429,56 @@ def _envio_refresh():
                     _live_wake.set()
     except Exception as e:
         log.exception("Envio portal refresh failed")
-        _envio_data["error"] = f"{type(e).__name__}: {str(e)[:160]}"
+        data["error"] = f"{type(e).__name__}: {str(e)[:160]}"
 
 
-def _envio_fresh() -> dict:
-    if time.time() - _envio_data["at"] > 60 and time.time() - _envio_data.get("tried", 0) > 30:
-        _envio_data["tried"] = time.time()
-        _envio_refresh()
-    return _envio_data
+def _envio_fresh(ctx=None) -> dict:
+    data = _envio_data if ctx is None else ctx["data"]
+    if time.time() - data["at"] > 60 and time.time() - data.get("tried", 0) > 30:
+        data["tried"] = time.time()
+        _envio_refresh(ctx)
+    return data
+
+
+# Extra accounts (added in the admin panel): each keeps its own Envio sign-in and its own data, so Account 1 is never touched.
+_envio_ctxs = {}
+_envio_ctxs_lock = threading.Lock()
+
+
+def _selected_accounts() -> list:
+    """The accounts the admin panel has selected: [] = only Account 1 (the default, nothing changes), otherwise the
+    extra accounts' Envio contexts. Mode "all" = Account 1 plus every extra account; "account" = that one account."""
+    try:
+        sel = _acct_selection()
+        accs = [x for x in _acct_all() if x["id"] != "env"]
+    except Exception:
+        return []
+    if sel.get("mode") == "all":
+        pick = accs
+    elif sel.get("account") and sel.get("account") != "env":
+        pick = [x for x in accs if x["id"] == sel["account"]]
+    else:
+        pick = []
+    return [c for c in (_envio_ctx(x) for x in pick) if c]
+
+
+def _envio_ctx(acc: dict):
+    """The Envio context of an extra account (a dict from accounts.py). Returns None when it has no account number.
+    The Envio sign-in is the account's own Envio username/password, else its TCS username/password."""
+    acct = (acc.get("account_no") or acc.get("customer_no") or "").strip()
+    if not acct:
+        return None
+    creds = ((acc.get("envio_username") or acc.get("username") or "").strip(),
+             acc.get("envio_password") or acc.get("password") or "")
+    with _envio_ctxs_lock:
+        ctx = _envio_ctxs.get(acc["id"])
+        if ctx is None or ctx["account_no"] != acct or ctx["creds"] != creds:
+            ctx = {"id": acc["id"], "name": acc.get("name") or acc["id"], "account_no": acct, "creds": creds,
+                   "slot": {"session": None, "at": 0.0, "error": ""}, "lock": threading.Lock(),
+                   "data": {"ledger": [], "lines": [], "at": 0.0, "error": ""}}
+            _envio_ctxs[acc["id"]] = ctx
+        ctx["name"] = acc.get("name") or acc["id"]
+        return ctx
 
 
 def _wk(label: str):
