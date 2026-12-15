@@ -314,6 +314,7 @@ def _tcs_base(env=None) -> str:
 _tcs_tokens_by_env = {}
 _blank_tokens = lambda: {"bearer": "", "bearer_exp": 0.0, "ecom": "", "ecom_exp": 0.0}
 _tcs_lock = threading.Lock()
+_misc_lock = threading.Lock()  # short bookkeeping done while serving a page (never held across a network call)
 
 
 def _expiry_ts(value, fallback_seconds=3000) -> float:
@@ -645,7 +646,7 @@ def _urdu_scan_loop():
 def _start_urdu_scan():
     if _urdu_scan["started"]:
         return
-    with _tcs_lock:
+    with _misc_lock:
         if _urdu_scan["started"]:
             return
         _urdu_scan["started"] = True
@@ -792,6 +793,17 @@ def _process_order_locked(order: dict) -> None:
 
 
 # ---------------------------------------------------------------- webhook endpoint
+from concurrent.futures import ThreadPoolExecutor as _TPE
+_order_pool = _TPE(max_workers=int(os.environ.get("ORDER_WORKERS", "4")), thread_name_prefix="order")  # a burst of orders waits in line instead of starting hundreds of threads
+
+
+def _run_order_job(order):
+    try:
+        process_order(order)
+    except Exception:
+        log.exception("Order job failed")
+
+
 @app.route("/webhooks/orders-create", methods=["POST"])
 def orders_create_webhook():
     raw_body = request.get_data()
@@ -807,7 +819,7 @@ def orders_create_webhook():
     order = json.loads(raw_body)
     # Respond fast; Shopify expects a quick 200 or it treats it as a failed
     # delivery and queues a retry even though we did receive it.
-    threading.Thread(target=process_order, args=(order,), daemon=True).start()
+    _order_pool.submit(_run_order_job, order)
     return "", 200
 
 
@@ -1029,11 +1041,25 @@ _TCS_SEM = threading.BoundedSemaphore(4)      # never more than 4 tracking calls
 _tcs_backoff = {"until": 0.0}                 # after an error answer from TCS: stop calling for a minute
 
 
+_ttl_state = {"at": 0.0, "ttl": 15.0}
+TRACK_CALLS_PER_SEC = float(os.environ.get("TRACK_CALLS_PER_SEC", "6"))
+
+
+def _moving_ttl() -> float:
+    """Seconds before a parcel that is still on its way is asked about again. 15 s (as always) up to about 90 moving parcels;
+    with more than that it grows so the refresh stays within what TCS can answer (a webhook event still refreshes a parcel at once)."""
+    now = time.time()
+    if now - _ttl_state["at"] > 10:
+        moving = sum(1 for v in list(_track_cache.values()) if (v[1] or {}).get("state") not in ("delivered", "returned"))
+        _ttl_state.update(at=now, ttl=min(900.0, max(15.0, moving / max(TRACK_CALLS_PER_SEC, 0.5))))
+    return _ttl_state["ttl"]
+
+
 def _track_one(cn: str):
     hit = _track_cache.get(cn)
     final = hit and (hit[1] or {}).get("state") in ("delivered", "returned")
-    # finished parcels never change; moving ones keep their current 15 s refresh (a webhook event forgets the entry at once)
-    if hit and (time.time() - hit[0] < (86400 if final else 15) or time.time() < _tcs_backoff["until"]):
+    # finished parcels never change; moving ones are refreshed every 15 s (a webhook event forgets the entry at once)
+    if hit and (time.time() - hit[0] < (86400 if final else _moving_ttl()) or time.time() < _tcs_backoff["until"]):
         return hit[1]
     row = _track_one_uncached(cn)
     if row is None and hit:
@@ -1128,7 +1154,10 @@ def _track_one_uncached(cn: str):
 _order_products = {}  # order name -> "Product x 2 + Other x 1", filled whenever orders are read
 
 
-def _shopify_orders_since(since_iso: str, fields: str, max_orders: int = 1500) -> list:
+SHOPIFY_MAX_ORDERS = int(os.environ.get("SHOPIFY_MAX_ORDERS", "1500"))
+
+
+def _shopify_orders_since(since_iso: str, fields: str, max_orders: int = SHOPIFY_MAX_ORDERS) -> list:
     """All orders created since a moment, following Shopify's pages (250 each)."""
     out, url = [], f"{SHOPIFY_BASE}/orders.json"
     params = {"status": "any", "limit": 250, "created_at_min": since_iso, "fields": fields}
@@ -2048,7 +2077,7 @@ def _report_cached(d_from: date, d_to: date, extra: str = "") -> dict:
     at once too while a fresh one is built in the background; only with no copy at all does the visitor wait.
     Visitors arriving together share one build instead of each starting their own."""
     key = (d_from, d_to, extra)
-    with _tcs_lock:
+    with _misc_lock:
         if key not in _rep_cache and len(_rep_cache) >= 12:  # keep memory small: forget the least recently built
             _rep_cache.pop(min(_rep_cache, key=lambda k: _rep_cache[k]["at"]), None)
         ent = _rep_cache.setdefault(key, {"rep": None, "at": 0.0, "lock": threading.Lock()})
@@ -2146,9 +2175,12 @@ def _live_loop():
         _live_wake.clear()
 
 
+_live_start_lock = threading.Lock()  # its own lock: _tcs_lock is held for seconds while a TCS token is fetched, and page requests must never wait for that
+
+
 def _ensure_live_thread():
     _live["last_hit"] = time.time()
-    with _tcs_lock:
+    with _live_start_lock:
         if _live["started"]:
             return
         _live["started"] = True
@@ -2853,7 +2885,7 @@ def _products_refresh_loop():
 
 
 def _ensure_products_thread():
-    with _tcs_lock:
+    with _misc_lock:
         if _products["started"]:
             return
         _products["started"] = True

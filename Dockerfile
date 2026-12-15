@@ -10,5 +10,5 @@ COPY . .
 RUN mkdir -p /data
 
 EXPOSE 8000
-# Same settings as the Procfile on Render: 1 worker, 4 threads, 60 s timeout.
-CMD ["gunicorn", "app:app", "--bind", "0.0.0.0:8000", "--workers", "1", "--threads", "4", "--timeout", "60", "--access-logfile", "-"]
+# Same settings as the Procfile on Render: 1 worker, 8 threads, 60 s timeout.
+CMD ["gunicorn", "app:app", "--bind", "0.0.0.0:8000", "--workers", "1", "--threads", "8", "--timeout", "60", "--access-logfile", "-"]
