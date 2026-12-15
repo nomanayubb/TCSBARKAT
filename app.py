@@ -22,6 +22,7 @@ import hashlib
 import hmac
 import html
 import base64
+import contextvars
 import json
 import logging
 import os
@@ -324,8 +325,58 @@ def _expiry_ts(value, fallback_seconds=3000) -> float:
         return time.time() + fallback_seconds
 
 
+# The account a report is being built for. None = Account 1 (the settings), exactly as always. An extra account is a dict
+# {"id", "name", "acc" (its saved login), "envio" (see _envio_ctx)} set only while that account's report is built.
+_ACC = contextvars.ContextVar("tcs_account", default=None)
+_acct_tokens_cache = {}
+
+
+def _acct_tokens(v: dict) -> tuple:
+    """(bearer, ecom token) of an extra account on the live host, with that account's own login; kept ~20 minutes."""
+    a = v["acc"]
+    hit = _acct_tokens_cache.get(v["id"])
+    if hit and time.time() - hit[0] < 1200 and hit[3] == (a.get("username"), a.get("password"), a.get("bearer_token"), a.get("client_id"), a.get("client_secret")):
+        return hit[1], hit[2]
+    base = _tcs_base("connect")
+    bearer = a.get("bearer_token", "")
+    if not bearer:
+        r = requests.get(f"{base}/auth/api/auth", params={"clientid": a.get("client_id", ""), "clientsecret": a.get("client_secret", "")}, timeout=(10, 30))
+        r.raise_for_status()
+        bearer = ((r.json() or {}).get("result") or {}).get("accessToken", "")
+        if not bearer:
+            raise RuntimeError("TCS authorization returned no token (check client id / secret)")
+    ecom = bearer
+    if a.get("username") and a.get("password"):
+        r = requests.get(f"{base}/ecom/api/authentication/token", headers={"Authorization": f"Bearer {bearer}"},
+                         params={"username": a["username"], "password": a["password"]}, timeout=(10, 30))
+        if r.status_code >= 400:  # never raise_for_status: its text contains the password URL
+            raise RuntimeError(f"TCS e-com login failed ({r.status_code})")
+        tok = (r.json() or {}).get("accesstoken")
+        if not tok:
+            raise RuntimeError("TCS e-com authentication returned no token (check username / password)")
+        ecom = urllib.parse.unquote(tok)
+    _acct_tokens_cache[v["id"]] = (time.time(), bearer, ecom, (a.get("username"), a.get("password"), a.get("bearer_token"), a.get("client_id"), a.get("client_secret")))
+    return bearer, ecom
+
+
+def _cust() -> str:
+    """The TCS customer number the report calls use: Account 1's from the settings, or the extra account's own."""
+    v = _ACC.get()
+    if v:
+        return v["acc"].get("customer_no") or v["acc"].get("account_no") or ""
+    return TCS_CUSTOMER_NO or TCS_ACCOUNT_NO
+
+
+def _in_ctx(fn):
+    """Run fn in worker threads under the account the caller is working for (threads do not inherit it by themselves)."""
+    ctx = contextvars.copy_context()
+    return lambda *a, **k: ctx.copy().run(fn, *a, **k)
+
+
 def _tcs_get_tokens(env=None) -> tuple:
     """Returns (bearer_token, ecom_access_token), refreshing either when near expiry."""
+    if _ACC.get():
+        return _acct_tokens(_ACC.get())
     env = env or TCS_ENV
     with _tcs_lock:
         _tcs_tokens = _tcs_tokens_by_env.setdefault(env, _blank_tokens())
@@ -935,8 +986,10 @@ def _tcs_status_labels(env=None) -> dict:
 def _fetch_tcs_parcels(d_from: date, d_to: date, env=None) -> list:
     """All parcels booked between the two dates, fetched in 7-day slices."""
     bearer, ecom = _tcs_get_tokens(env)
-    if not (TCS_USERNAME and TCS_PASSWORD):
+    v = _ACC.get()
+    if not (v["acc"].get("username") and v["acc"].get("password") if v else (TCS_USERNAME and TCS_PASSWORD)):
         raise RuntimeError("Add TCS_USERNAME and TCS_PASSWORD (your TCS/Envio API login) in Render - the report needs an E-COM access token")
+    pd = _pd_rows if not v else _pd_extra.setdefault(v["id"], {})  # an extra account never falls back on another account's rows
     parcels = {}
     cur = d_from
     while cur <= d_to:
@@ -949,7 +1002,7 @@ def _fetch_tcs_parcels(d_from: date, d_to: date, env=None) -> list:
                     headers={"Authorization": f"Bearer {bearer}"},
                     params={  # TCS reads GET parameters from the query string
                         "accesstoken": ecom,
-                        "customerno": TCS_CUSTOMER_NO or TCS_ACCOUNT_NO,
+                        "customerno": _cust(),
                         "fromdate": cur.isoformat(),
                         "todate": end.isoformat(),
                     },
@@ -958,6 +1011,8 @@ def _fetch_tcs_parcels(d_from: date, d_to: date, env=None) -> list:
                 if r.status_code == 401:
                     with _tcs_lock:
                         _tcs_tokens_by_env.pop(env or TCS_ENV, None)
+                        if v:
+                            _acct_tokens_cache.pop(v["id"], None)
                     raise RuntimeError(f"TCS rejected the token (401): {_tcs_reject_reason(r)}")
                 r.raise_for_status()
                 rows = (r.json() or {}).get("detail") or []
@@ -969,9 +1024,9 @@ def _fetch_tcs_parcels(d_from: date, d_to: date, env=None) -> list:
                 time.sleep(2)
         if rows is None:
             # a failed answer must not wipe what we knew: use the last good rows of this period (never invented ones)
-            old = [x for x in list(_pd_rows.values())
+            old = [x for x in list(pd.values())
                    if (b := _parse_dmy(x.get("booking date"))) and cur <= b <= end]
-            if not _pd_rows:
+            if not pd:
                 raise last_err
             log.warning("TCS Payment Detail failed for %s..%s (%s): using the last good copy (%d parcels)",
                         cur, end, str(last_err).split("?")[0][:80], len(old))
@@ -980,12 +1035,13 @@ def _fetch_tcs_parcels(d_from: date, d_to: date, env=None) -> list:
             cn = str(row.get("cn by courier") or "")
             if cn:
                 parcels[cn] = row
-                _pd_rows[cn] = row
+                pd[cn] = row
         cur = end + timedelta(days=1)
     return list(parcels.values())
 
 
-_pd_rows = {}  # CN -> the last good Payment Detail row TCS gave for it
+_pd_rows = {}  # CN -> the last good Payment Detail row TCS gave for it (Account 1)
+_pd_extra = {}  # extra account id -> the same, kept apart per account
 
 
 TCS_REPORT_ENV = os.environ.get("TCS_REPORT_ENV", "").strip().lower()
@@ -996,6 +1052,8 @@ def _report_envs() -> list:
     """Reading a report is harmless, so unlike booking it may use live data.
     With a ready-made bearer token we try production, then sandbox, and remember
     which one TCS accepts."""
+    if _ACC.get():
+        return ["connect"]  # an extra account is read on the live host with its own login
     if TCS_REPORT_ENV:
         return [TCS_REPORT_ENV]
     if TCS_BEARER_TOKEN:
@@ -1243,7 +1301,7 @@ def _loadsheet_cns(d_from: date, d_to: date) -> list:
     out, cur = [], d_from
     while cur <= d_to:
         end = min(cur + timedelta(days=6), d_to)
-        key = (cur.isoformat(), end.isoformat())
+        key = (cur.isoformat(), end.isoformat()) + ((_ACC.get()["id"],) if _ACC.get() else ())
         hit = _loadsheet_cache.get(key)
         if hit and time.time() - hit[0] < 60:
             out += hit[1]
@@ -1252,7 +1310,7 @@ def _loadsheet_cns(d_from: date, d_to: date) -> list:
                 bearer, ecom = _tcs_get_tokens("connect")
                 r = requests.get(f"{_tcs_base('connect')}/ecom/api/report/loadsheetlogs",
                                  headers={"Authorization": f"Bearer {bearer}"},
-                                 params={"accesstoken": ecom, "customerno": TCS_CUSTOMER_NO or TCS_ACCOUNT_NO,
+                                 params={"accesstoken": ecom, "customerno": _cust(),
                                          "fromdate": key[0], "todate": key[1]}, timeout=(10, 60))
                 body = r.json() if r.ok else {}
                 cns = []
@@ -1315,9 +1373,109 @@ def _fetch_via_tracking(d_from: date, d_to: date, extra: str = "") -> list:
     return [r for r in rows if (b := _parse_dmy(r["booking date"])) and d_from <= b <= d_to]
 
 
+def _cur_envio_ctx():
+    v = _ACC.get()
+    return v["envio"] if v else None
+
+
+def _cur_envio_data() -> dict:
+    """The portal data of the account being worked on (Account 1's own dict unless an extra account is set)."""
+    v = _ACC.get()
+    return v["envio"]["data"] if v and v.get("envio") else _envio_data
+
+
+def _view_accounts() -> list:
+    """The accounts the admin selection asks to see, as [{"id","name","acc","envio"}]. Account 1 is {"id": "env"}.
+    The default (nothing saved, or Account 1 chosen) is just Account 1, so every page behaves exactly as before."""
+    env = {"id": "env", "name": "Account 1", "acc": None, "envio": None}
+    try:
+        sel = _acct_selection()
+        accs = [x for x in _acct_all() if x["id"] != "env"]
+    except Exception:
+        return [env]
+    if sel.get("mode") == "all":
+        pick, with_env = accs, True
+    elif sel.get("account") and sel.get("account") != "env":
+        pick, with_env = [x for x in accs if x["id"] == sel["account"]], False
+    else:
+        return [env]
+    out = [env] if with_env else []
+    for x in pick:
+        c = _envio_ctx(x)
+        out.append({"id": x["id"], "name": x.get("name") or x["id"], "acc": x, "envio": c})
+    return out or [env]
+
+
+def _single_account() -> bool:
+    v = _view_accounts()
+    return len(v) == 1 and v[0]["id"] == "env"
+
+
+def _merge_reps(items: list, errors: list) -> dict:
+    """One report from the per-account reports. Every parcel and payment keeps the name of its account; nothing is
+    estimated or shared between accounts."""
+    reps = [r for _, r in items]
+    first = reps[0]
+    status_totals, by_date = Counter(), {}
+    for r in reps:
+        status_totals.update(r["status_totals"])
+        for k, v in r["by_date"].items():
+            d = by_date.setdefault(k, {"total": 0, "statuses": Counter(), "charges": 0.0})
+            d["total"] += v["total"]
+            d["statuses"].update(v["statuses"])
+            d["charges"] += v["charges"]
+    parcels, payments, lite, unbooked, nonshop, summary = [], [], [], [], [], []
+    for name, r in items:
+        for lst, out in ((r["parcels"], parcels), (r["payments"], payments), (r["pay_lite"], lite),
+                         (r["unbooked"], unbooked), (r["non_shopify"], nonshop)):
+            for x in lst:
+                x["account"] = name
+                out.append(x)
+        for row in r["pay_summary"]:
+            row = dict(row)
+            row["group"] = f"<small>{html.escape(name)}</small><br>" + str(row.get("group", ""))
+            summary.append(row)
+    parcels.sort(key=lambda p: (p["booked"], str(p["cn"])), reverse=True)
+    payments.sort(key=lambda p: (p["booked"], str(p["cn"])), reverse=True)
+    return {
+        "from": first["from"], "to": first["to"], "env": ", ".join(dict.fromkeys(str(r["env"]) for r in reps)),
+        "total": sum(r["total"] for r in reps), "delivery_charges": round(sum(r["delivery_charges"] for r in reps), 2),
+        "amount_paid": round(sum(r["amount_paid"] for r in reps), 2),
+        "status_totals": dict(status_totals.most_common()),
+        "by_date": {k: {"total": v["total"], "statuses": dict(v["statuses"]), "charges": round(v["charges"], 2)}
+                    for k, v in sorted(by_date.items(), reverse=True)},
+        "parcels": parcels, "returns": [p for p in parcels if p["state"] in ("returned", "returning")],
+        "payments": payments, "pay_lite": lite, "pay_summary": summary, "statement": [],
+        "unbooked": unbooked, "non_shopify": nonshop,
+        "accounts": [n for n, _ in items], "account_errors": errors,
+    }
+
+
+def _build_report_sel(d_from: date, d_to: date, extra: str = "") -> dict:
+    """The report for what the admin selected. Only Account 1 (the default): exactly _build_report, untouched.
+    Otherwise each account is built on its own (its token, customer number and portal data) and the results are joined.
+    An account TCS does not answer for is left out and named in "account_errors": its numbers are never guessed."""
+    views = _view_accounts()
+    if len(views) == 1 and views[0]["id"] == "env":
+        return _build_report(d_from, d_to, extra)
+    items, errors = [], []
+    for v in views:
+        tok = _ACC.set(None if v["id"] == "env" else v)
+        try:
+            items.append((v["name"], _build_report(d_from, d_to, extra)))
+        except Exception as e:
+            log.exception("Report for account %s failed", v["name"])
+            errors.append({"account": v["name"], "error": f"{type(e).__name__}: {str(e).split('?')[0][:160]}"})
+        finally:
+            _ACC.reset(tok)
+    if not items:
+        raise RuntimeError("; ".join(f"{e['account']}: {e['error']}" for e in errors))
+    return _merge_reps(items, errors)
+
+
 def _build_report(d_from: date, d_to: date, extra: str = "") -> dict:
     try:
-        _envio_fresh()  # the payout table is built from the portal data, so read it first
+        _envio_fresh(_cur_envio_ctx())  # the payout table is built from the portal data, so read it first
     except Exception:
         log.exception("Envio read before report failed")
     rep = _build_report_core(d_from, d_to, extra)
@@ -1332,13 +1490,19 @@ def _build_report_core(d_from: date, d_to: date, extra: str = "") -> dict:
     try:
         rows, used_env = _fetch_parcels_any_env(d_from, d_to)
     except Exception as e:
+        if _ACC.get():
+            raise  # an extra account has no cns.txt list: never show another account's parcels in its place
         log.warning("Payment Detail unavailable (%s) - using CN tracking", str(e)[:80])
         rows, used_env = _fetch_via_tracking(d_from, d_to, extra), "connect (tracking)"
     unbooked = []
     try:  # add parcels the ledger doesn't list yet, found through the Shopify order numbers
+        if _ACC.get():
+            raise LookupError("extra account: parcels come from its own Payment Detail only")
         have = {str(x.get("cn by courier")) for x in rows}
         extra, unbooked = _fetch_by_shopify_orders(d_from, d_to)
         rows = rows + [x for x in extra if str(x["cn by courier"]) not in have]
+    except LookupError:
+        pass
     except Exception:
         log.exception("Shopify order lookup for the report failed")
     if rows and "tracking" not in used_env:  # live tracking status is more complete than the ledger code
@@ -1545,8 +1709,9 @@ def _pay_summary(payments: list) -> list:
     out = []
     paid = [p for p in payments if p["pay_status"] == "Paid"]
     esc = html.escape
-    ledger = _envio_data.get("ledger") or []
-    adv = _advance_rows(_envio_data.get("lines") or [], payments) if ledger else []
+    ed = _cur_envio_data()
+    ledger = ed.get("ledger") or []
+    adv = _advance_rows(ed.get("lines") or [], payments) if ledger else []
 
     def prod(order):
         t = ", ".join(dict.fromkeys(t for t, _ in _order_items.get(order, [])))
@@ -1608,7 +1773,7 @@ def _pay_summary(payments: list) -> list:
                   + f"<div>Amount to be paid: {f2(dsum)} - {f2(asum)} = <b>{f2(round(dsum - asum, 2))}</b></div>"
                   f"<div><small>TCS invoice payable: {esc(str(v.get('AMOUNTPAYABLE', '')))}</small></div>")
         # self-check: every statement line of the week must have been classified and counted
-        week_lines = [l for l in (_envio_data.get("lines") or []) if l["_week"] == w]
+        week_lines = [l for l in (ed.get("lines") or []) if l["_week"] == w]
         classified = len(same) + len(follow) + len(advance) + len(zero)
         if len(week_lines) != classified:
             netpay += (f"<div style='{RED}'><b>CHECK:</b> TCS has {len(week_lines)} lines for this week but {classified} were "
@@ -2002,7 +2167,7 @@ def _statement_lines(rep: dict) -> list:
 
 def _statement_html(rep: dict, esc) -> str:
     """TCS's own Payment Ledger (weekly invoices) and Payment Details (line by line), read from the Envio portal."""
-    d = _envio_fresh()
+    d = _envio_view(True)
     if not d["lines"] and not d["ledger"]:
         return ("<div class='sec' id='sec-stmt'><h3>TCS payment ledger (from the Envio portal)</h3><p>Not available: "
                 + esc(d["error"] or "waiting for the first read") + "</p></div>")
@@ -2045,7 +2210,7 @@ def _statement_html(rep: dict, esc) -> str:
 def _portal_totals() -> dict:
     """Top-of-page money cards from TCS's own statement lines: COD paid out and the delivery charges
     (shipping + fuel + sales tax) TCS has cut."""
-    lines = _envio_data.get("lines") or []
+    lines = _envio_view().get("lines") or []
     cod = sum(_num(l.get("CODAmount")) for l in lines)
     ship = sum(_num(l.get("ShippingChg")) for l in lines)
     fee = sum(_num(l.get("CODAmount")) - _num(l.get("GSTWH")) - _num(l.get("ITWH")) - _num(l.get("BalPayable"))
@@ -2091,7 +2256,7 @@ def _report_html(rep: dict, key: str) -> str:
         f"to <input type='date' name='to' value='{esc(rep['to'])}'> <button>Show</button></form><br>"
         f"<div class='c'><b>{rep['total']}</b><br>parcels booked</div>"
         + "".join(f"<div class='c'><b>{n}</b><br>{esc(s)}</div>" for s, n in rep["status_totals"].items())
-        + f"<div class='c'><b id='cardcod'>{_envio_fresh() and _portal_totals()['cod']:,.0f}</b><br>COD paid</div>"
+        + f"<div class='c'><b id='cardcod'>{_envio_view(True) and _portal_totals()['cod']:,.0f}</b><br>COD paid</div>"
         f"<div class='c'><b id='cardfee'>{_portal_totals()['fee']:,.2f}</b><br>delivery charges (shipping + fuel + sales tax)</div>"
         "<div id='modebar'><b>View:</b> <button data-m='date'>By date (1 to N for each day)</button> "
         "<button data-m='all'>All together (1 to N overall)</button></div>"
@@ -2125,7 +2290,7 @@ def _report_cached(d_from: date, d_to: date, extra: str = "") -> dict:
     """Same report as _build_report. A copy up to 20 s old is served at once; an older one (up to 15 min) is served
     at once too while a fresh one is built in the background; only with no copy at all does the visitor wait.
     Visitors arriving together share one build instead of each starting their own."""
-    key = (d_from, d_to, extra)
+    key = (d_from, d_to, extra, tuple(v["id"] for v in _view_accounts()))
     with _misc_lock:
         if key not in _rep_cache and len(_rep_cache) >= 12:  # keep memory small: forget the least recently built
             _rep_cache.pop(min(_rep_cache, key=lambda k: _rep_cache[k]["at"]), None)
@@ -2135,7 +2300,7 @@ def _report_cached(d_from: date, d_to: date, extra: str = "") -> dict:
         with ent["lock"]:
             if ent["rep"] is not None and time.time() - ent["at"] < 5:
                 return  # someone just built it
-            ent["rep"] = _build_report(d_from, d_to, extra)
+            ent["rep"] = _build_report_sel(d_from, d_to, extra)
             ent["at"] = time.time()
 
     def build_quietly():
@@ -2214,7 +2379,9 @@ def _live_loop():
             continue
         try:
             today = datetime.now(timezone(timedelta(hours=DISPLAY_UTC_OFFSET_HOURS))).date()
-            _live["rep"] = _build_report(today - timedelta(days=LIVE_DAYS), today)
+            sig = tuple(v["id"] for v in _view_accounts())
+            _live["rep"] = _build_report_sel(today - timedelta(days=LIVE_DAYS), today)
+            _live["sig"] = sig  # which accounts this report is for (the change bell starts afresh when it changes)
             _live["at"] = time.time()
             _live["error"] = ""
         except Exception as e:
@@ -2440,6 +2607,51 @@ def _envio_fresh(ctx=None) -> dict:
     return data
 
 
+def _envio_view(refresh: bool = False) -> dict:
+    """The portal data of what the admin selected. Only Account 1 (the default): Account 1's own dict, untouched.
+    Otherwise the selected accounts' ledgers and lines joined, each billing week carrying its account's name so that
+    two accounts' weeks of the same dates never mix."""
+    views = _view_accounts()
+    if len(views) == 1 and views[0]["id"] == "env":
+        return _envio_fresh() if refresh else _envio_data
+    ledger, lines, ats, errs = [], [], [], []
+    for v in views:
+        d = (_envio_fresh(v["envio"]) if refresh else (v["envio"]["data"] if v["envio"] else _envio_data))
+        sfx = f" \u00b7 {v['name']}"
+        for x in d.get("ledger") or []:
+            x2 = dict(x)
+            x2["BILLING_WEEK"] = f"{x['BILLING_WEEK']}{sfx}"
+            x2["_account"] = v["name"]
+            ledger.append(x2)
+        for l in d.get("lines") or []:
+            l2 = dict(l)
+            l2["_week"] = f"{l['_week']}{sfx}"
+            l2["_account"] = v["name"]
+            lines.append(l2)
+        ats.append(d.get("at") or 0.0)
+        if d.get("error"):
+            errs.append(f"{v['name']}: {d['error']}")
+    return {"ledger": ledger, "lines": lines, "at": min(ats) if ats else 0.0, "error": " | ".join(errs)}
+
+
+def _pay_summary_sel(pays: list) -> list:
+    """The TCS payout table for the selection: one block per account (each with its own weekly reports), labelled."""
+    views = _view_accounts()
+    if len(views) == 1 and views[0]["id"] == "env":
+        return _pay_summary(pays)
+    out = []
+    for v in views:
+        tok = _ACC.set(None if v["id"] == "env" else v)
+        try:
+            for row in _pay_summary([p for p in pays if p.get("account") == v["name"]]):
+                row = dict(row)
+                row["group"] = f"<small>{html.escape(v['name'])}</small><br>" + str(row.get("group", ""))
+                out.append(row)
+        finally:
+            _ACC.reset(tok)
+    return out
+
+
 # Extra accounts (added in the admin panel): each keeps its own Envio sign-in and its own data, so Account 1 is never touched.
 _envio_ctxs = {}
 _envio_ctxs_lock = threading.Lock()
@@ -2483,8 +2695,9 @@ def _envio_ctx(acc: dict):
 
 def _wk(label: str):
     try:
-        return datetime.strptime(label[:6] + label[-4:], "%d_%b%Y")
-    except ValueError:
+        m = re.match(r"(\d{2}_[A-Za-z]{3}).*?(\d{4})", label)  # "08_Nov-14_Nov2026" (an account name may follow it)
+        return datetime.strptime(m.group(1) + m.group(2), "%d_%b%Y")
+    except (ValueError, AttributeError):
         return datetime.min
 
 
@@ -2583,10 +2796,11 @@ def system_json():
         abort(401)
     _ensure_live_thread()
     now = time.time()
+    _pv = _envio_view()  # Account 1's own dict unless more accounts are selected
     last_ev = _webhook_events[-1]["at"] if _webhook_events else ""
     return jsonify({
-        "portal": {"ok": bool(_envio_data["at"]) and now - _envio_data["at"] < 300 and not _envio_data["error"],
-                   "age": int(now - _envio_data["at"]) if _envio_data["at"] else None, "error": _envio_data["error"]},
+        "portal": {"ok": bool(_pv["at"]) and now - _pv["at"] < 300 and not _pv["error"],
+                   "age": int(now - _pv["at"]) if _pv["at"] else None, "error": _pv["error"]},
         "tracking": {"ok": bool(_live["at"]) and now - _live["at"] < 180 and not _live["error"],
                      "age": int(now - _live["at"]) if _live["at"] else None, "error": _live["error"]},
         "webhook": {"ok": bool(_webhook_events), "events": _webhook_seq[0], "last_at": last_ev},
@@ -2631,7 +2845,7 @@ def export_csv():
     if table == "statement":
         w.writerow(["Billing week", "CN", "Reference", "Booking date", "Consignee", "Origin", "Destination", "Status",
                     "COD", "Shipping", "OSA", "GST WH", "IT WH", "Net payable"])
-        for l in _envio_data.get("lines") or []:
+        for l in _envio_view().get("lines") or []:
             w.writerow([l["_week"], l.get("ConsignmentNumber"), l.get("CustomerReference"), l.get("BookingDate"),
                         l.get("Consignee"), l.get("Origin"), l.get("Destination"), l.get("DeliveryStatus"),
                         l.get("CODAmount"), l.get("ShippingChg"), l.get("OSA"), l.get("GSTWH"), l.get("ITWH"), l.get("BalPayable")])
@@ -2664,7 +2878,7 @@ def rate_json():
 def ledger_json():
     if not ORDERS_PAGE_KEY or not hmac.compare_digest(request.args.get("key", ""), ORDERS_PAGE_KEY):
         abort(401)
-    d = _envio_fresh()
+    d = _envio_view(True)
     if not d["ledger"] and not d["lines"]:
         return jsonify({"loading": True, "error": d["error"]}), 200
     lines = sorted(d["lines"], key=lambda r: _wk(r["_week"]), reverse=True)
@@ -2716,9 +2930,9 @@ def payments_json():
     if not rep:
         return jsonify({"loading": True, "error": _live["error"]}), 200
     pays = [p for p in rep.get("payments", []) if _in_range(p["booked"], request.args)]
-    _envio_fresh()
+    _envio_view(True)
     return jsonify({"payments": pays, "totals": _pay_totals(pays),
-                    "summary": _pay_summary(pays or [p for p in rep.get("pay_lite", []) if _in_range(p["booked"], request.args)])}), 200
+                    "summary": _pay_summary_sel(pays or [p for p in rep.get("pay_lite", []) if _in_range(p["booked"], request.args)])}), 200
 
 
 @app.route("/returns.json", methods=["GET"])

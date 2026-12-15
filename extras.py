@@ -50,11 +50,11 @@ def parcels():
 
 
 def lines():
-    return A._envio_data.get("lines") or []
+    return A._envio_view().get("lines") or []
 
 
 def ledger():
-    return A._envio_data.get("ledger") or []
+    return A._envio_view().get("ledger") or []
 
 
 def events():
@@ -794,8 +794,12 @@ def _watch():
     while True:
         CH["loops"] = CH.get("loops", 0) + 1
         try:
-            marks = (A._live.get("at"), A._envio_data.get("at"))
-            if marks != CH["marks"] and rep():
+            sig = tuple(v["id"] for v in A._view_accounts())
+            if sig != CH.get("sig"):  # another account (or cost centre) was chosen: start the comparison afresh, no false alarms
+                with _ch_lock:
+                    CH["snap"], CH["marks"], CH["sig"] = None, (None, None), sig
+            marks = (A._live.get("at"), A._envio_view().get("at"))
+            if marks != CH["marks"] and rep() and A._live.get("sig") == sig:
                 snap = _snapshot()
                 with _ch_lock:
                     if CH["snap"] is not None:

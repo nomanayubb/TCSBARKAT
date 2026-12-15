@@ -256,4 +256,8 @@ def register(flask_app, A):
                     return jsonify({"ok": False, "error": "choose a cost centre"}), 400
             d["selection"] = sel
             save(d)
+        try:
+            A._live_wake.set()  # the live report and the bell follow the new selection at once
+        except Exception:
+            pass
         return jsonify({"ok": True, "selection": sel})
