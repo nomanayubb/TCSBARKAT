@@ -24,7 +24,7 @@ MAX_ACCOUNTS = 20
 SECRET_FIELDS = ("password", "bearer_token", "client_secret", "envio_password")
 TEXT_FIELDS = ("name", "account_no", "customer_no", "username", "client_id", "cost_center_code", "envio_username")
 MODES = ("cost_center", "account", "all")
-CC_CACHE_SECONDS = 600
+CC_CACHE_SECONDS = 20  # short: a cost centre made at TCS must show up at once (it was 600 s and hid new ones)
 
 _lock = threading.Lock()
 _cc_cache = {}  # account id -> (time, result)
@@ -154,7 +154,8 @@ def register(flask_app, A):
             name = pick(row, "costcenter", "name") or pick(row, "name")
             items.append({"code": code, "name": name or code, "raw": row})
         res = {"items": items, "count": len(items)}
-        _cc_cache[a["id"]] = (time.time(), res)
+        if items:  # never keep an empty answer: it would hide the cost centres TCS gives a moment later
+            _cc_cache[a["id"]] = (time.time(), res)
         return res
 
     # ---------- for the rest of the app (read only) ----------
