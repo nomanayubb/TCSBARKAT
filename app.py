@@ -2254,6 +2254,10 @@ def _statement_html(rep: dict, esc) -> str:
     heads = ("CN", "Reference", "Booking date", "Consignee", "Origin", "Destination", "Kg", "Status", "COD amount",
              "Shipping CHG", "OSA", "GST WH @ 2%", "IT WH @ 2%", "Addl. Non-Filer IT WH", "Pre Schedule Pay Date", "Net payable")
     lines = sorted(d["lines"], key=lambda r: _wk(r["_week"]), reverse=True)
+    names = _shopify_names()
+    lines = [dict(r, cost_center=_cc_cn.get(str(r.get("ConsignmentNumber") or ""), ""),
+                  order_from=_order_from(str(r.get("CustomerReference") or ""), names)) for r in lines]
+    keys, heads = keys + ("cost_center", "order_from"), heads + ("Cost centre", "Order from")
     for r in lines:
         r["week"] = r["_week"]
     tot = {}
@@ -2278,6 +2282,37 @@ def _statement_html(rep: dict, esc) -> str:
         "<div class='w'><table id='stmttbl'><tr><th>#</th>" + "".join(f"<th>{h}</th>" for h in heads) + "</tr>"
         + _grouped_rows(lines, "week", keys, esc, len(keys) + 1) + "</table></div></div>"
     )
+
+
+_shop_names = {"at": 0.0, "names": frozenset()}
+
+
+def _shopify_names() -> frozenset:
+    """Order names of the last 200 days, to say which statement lines are Shopify orders (re-read at most every 10 min)."""
+    if time.time() - _shop_names["at"] > 600:
+        _shop_names["at"] = time.time()
+        try:
+            since = (datetime.now(timezone.utc) - timedelta(days=200)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            rows = _shopify_orders_page_through({"status": "any", "limit": 250, "created_at_min": since, "fields": "id,name"}, 20000)
+            _shop_names["names"] = frozenset(str(o.get("name")) for o in rows)
+        except Exception:
+            log.warning("Shopify order names not read; 'Order from' stays empty for them")
+    return _shop_names["names"]
+
+
+AVERIXA_SHOPS = {"MAIN": "Averixa", "ELEC": "Averixa Electronics", "MOB": "Averixa Mobiles",
+                 "AUTO": "Averixa Autoparts", "ATT": "Averixa Attire", "BOOK": "Averixa Books"}
+
+
+def _order_from(ref: str, shop_names) -> str:
+    """Whose order a parcel is, from its reference alone: a Shopify order name, or AVX-<shop>-<number> for the Averixa
+    shops. Every line of the statement has a parcel, so each is "booked". Anything else is not guessed."""
+    if ref in shop_names:
+        return "Shopify - booked"
+    m = re.match(r"AVX-([A-Z]+)-", ref.strip().upper())
+    if m and m.group(1) in AVERIXA_SHOPS:
+        return f"{AVERIXA_SHOPS[m.group(1)]} - booked"
+    return "Not matched - booked"
 
 
 def _portal_totals() -> dict:
@@ -3548,6 +3583,8 @@ import extras  # extra tools page, change bell: kept in their own file
 extras.register(app, sys.modules[__name__])
 import accounts  # several TCS accounts + cost centres for the admin panel (part 1: list and selection only)
 accounts.register(app, sys.modules[__name__])
+import tcs_app  # "Booked orders" and "Ship by TCS" pages of the admin's TCS menu
+tcs_app.register(app, sys.modules[__name__])
 
 
 if __name__ == "__main__":
