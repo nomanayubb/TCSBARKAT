@@ -12,12 +12,29 @@ import time
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 
-from flask import abort, jsonify, request
+from flask import Response, abort, jsonify, request
 
 _book_lock = threading.Lock()
 _rep_cache = {}  # (account id, from, to) -> (time, rows)
 REP_CACHE_SECONDS = 120
 REF_DAYS = 45  # how far back the load sheets are read to see whether an order already has a parcel
+
+
+def find_cn(x, depth=0) -> str:
+    """The CN anywhere in TCS's booking answer (the spelling of the field is not documented)."""
+    if depth > 4:
+        return ""
+    if isinstance(x, dict):
+        for k, v in x.items():
+            if str(k).lower() in ("consignmentno", "consignmentnumber", "cnno", "cn", "cnnumber") and str(v or "").strip().isdigit():
+                return str(v).strip()
+        x = list(x.values())
+    if isinstance(x, list):
+        for v in x:
+            got = find_cn(v, depth + 1)
+            if got:
+                return got
+    return ""
 
 
 def register(flask_app, A):
@@ -245,7 +262,7 @@ def register(flask_app, A):
                     A.log.info("Booking answer for %s: %s %s", ref, resp.status_code, resp.text[:600])
                     data = resp.json()
                     low = {str(k).lower(): v for k, v in data.items()}
-                    cn = str(low.get("consignmentno") or low.get("cnno") or low.get("cn") or "").strip()
+                    cn = find_cn(data)
                     ok = str(low.get("status")).lower() == "true" or str(low.get("message")).upper() == "SUCCESS"
                     if ok and not cn:
                         # TCS says yes but gives no number: keep the order blocked so it cannot be booked twice
@@ -279,6 +296,28 @@ def register(flask_app, A):
                 results.append(res)
             _rep_cache.clear()
         return jsonify({"ok": True, "results": results})
+
+    # ---------- the slip (label) with the CN, exactly as TCS prints it ----------
+    @flask_app.route("/tcs-app/slip")
+    def app_slip():
+        guard()
+        a = account(request.args.get("account"))
+        cn = request.args.get("cn", "").strip()
+        if not cn.isdigit():
+            return jsonify({"ok": False, "error": "bad CN"}), 400
+        try:
+            with working_for(a):
+                bearer, ecom = A._tcs_get_tokens("connect")
+            r = A.requests.get(f"{A._tcs_base('connect')}/ecom/api/print/label",
+                               headers={"Authorization": f"Bearer {bearer}"},
+                               params={"accesstoken": ecom, "consignmentno": cn, "printtype": 6, "shipperDetails": "true"},
+                               timeout=(10, 60))
+        except Exception as e:
+            return jsonify({"ok": False, "error": f"Could not reach TCS ({type(e).__name__})"}), 502
+        if r.status_code != 200 or not r.content.startswith(b"%PDF"):
+            return jsonify({"ok": False, "error": f"TCS gave no slip for this CN ({r.status_code})"}), 502
+        return Response(r.content, mimetype="application/pdf",
+                        headers={"Content-Disposition": f'inline; filename="TCS-{cn}.pdf"'})
 
     # ---------- pages ----------
     @flask_app.route("/tcs-app/booked")
@@ -320,6 +359,7 @@ function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return
 function api(path,params,body){params=params||{};params.key=KEY;
  return fetch(path+'?'+new URLSearchParams(params),body?{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}:{cache:'no-store'})
  .then(function(r){return r.json().catch(function(){return{ok:false,error:'Server error '+r.status}})})}
+function slip(cn){return '<a href="/tcs-app/slip?'+esc(new URLSearchParams({key:KEY,account:$('acc').value,cn:cn}).toString())+'" target="_blank">Slip</a>'}
 function msg(t,bad){$('msg').textContent=t||'';$('msg').className=bad?'bad':''}
 function loadCc(){var sel=$('cc');sel.innerHTML='<option>loading...</option>';
  return api('/api/tcs-accounts/'+encodeURIComponent($('acc').value)+'/cost-centers').then(function(d){
@@ -328,9 +368,9 @@ function loadCc(){var sel=$('cc');sel.innerHTML='<option>loading...</option>';
   if(!d.ok)msg(d.error,true)})}
 function drawBooked(){var o=$('cc').selectedOptions[0],name=o&&o.value?o.getAttribute('data-name'):'';
  var rows=booked.filter(function(r){return !name||r.cost_center===name});
- $('t').innerHTML='<tr><th>#</th><th>CN</th><th>Booked</th><th>Order</th><th>City</th><th>Status</th><th>COD</th><th>Product</th><th>Cost centre</th><th>Fulfilment</th></tr>'+
+ $('t').innerHTML='<tr><th>#</th><th>CN</th><th>Booked</th><th>Order</th><th>City</th><th>Status</th><th>COD</th><th>Product</th><th>Cost centre</th><th>Slip</th><th>Fulfilment</th></tr>'+
   rows.map(function(r,i){return '<tr><td>'+(i+1)+'</td><td>'+esc(r.cn)+'</td><td>'+esc(r.booked)+'</td><td>'+esc(r.order)+'</td><td>'+esc(r.city)+'</td><td>'+esc(r.status)+
-  '</td><td>'+esc(r.cod)+'</td><td>'+esc(r.product)+'</td><td>'+esc(r.cost_center)+'</td><td><span class="done">Fulfilled by TCS</span></td></tr>'}).join('');
+  '</td><td>'+esc(r.cod)+'</td><td>'+esc(r.product)+'</td><td>'+esc(r.cost_center)+'</td><td>'+slip(r.cn)+'</td><td><span class="done">Fulfilled by TCS</span></td></tr>'}).join('');
  msg(rows.length+' orders')}
 var F=[['ref','Order no'],['name','Name'],['mobile','Mobile'],['address','Address'],['city','City'],['cod','COD'],['weight','Kg'],['pieces','Pieces'],['content','Contents']];
 function row(o){var tr=document.createElement('tr');tr.innerHTML='<td><input type="checkbox" class="pick"></td>'+F.map(function(f){
@@ -352,7 +392,7 @@ function book(){var trs=[].filter.call($('t').rows,function(r){var c=r.querySele
  api('/tcs-app/book',{},{account:$('acc').value,cost_center:$('cc').value,orders:orders}).then(function(d){
   $('book').disabled=false;if(!d.ok){msg(d.error,true);return}
   d.results.forEach(function(x,i){var tr=trs[i],td=tr.querySelector('.res');
-   if(x.ok){td.innerHTML='<span class="done">Fulfilled by TCS</span><br>CN '+esc(x.cn)+(x.shopify&&x.shopify!=='fulfilled'?'<br><span class="bad">Shopify '+esc(x.shopify)+'</span>':'');
+   if(x.ok){td.innerHTML='<span class="done">Fulfilled by TCS</span><br>CN '+esc(x.cn)+' &middot; '+slip(x.cn)+(x.shopify&&x.shopify!=='fulfilled'?'<br><span class="bad">Shopify '+esc(x.shopify)+'</span>':'');
     var c=tr.querySelector('.pick');c.checked=false;c.disabled=true;c.className=''}
    else td.innerHTML='<span class="bad">'+esc(x.error)+'</span>'});
   msg('Done. Booked orders are in the "Booked orders" tab.')})}
