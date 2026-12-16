@@ -1395,6 +1395,9 @@ def _view_accounts() -> list:
         return [env]
     if sel.get("mode") == "all":
         pick, with_env = accs, True
+    elif sel.get("mode") == "custom":
+        ids = list(sel.get("accounts") or [])
+        pick, with_env = [x for x in accs if x["id"] in ids], "env" in ids
     elif sel.get("account") and sel.get("account") != "env":
         pick, with_env = [x for x in accs if x["id"] == sel["account"]], False
     else:
@@ -2672,6 +2675,8 @@ def _selected_accounts() -> list:
         return []
     if sel.get("mode") == "all":
         pick = accs
+    elif sel.get("mode") == "custom":
+        pick = [x for x in accs if x["id"] in (sel.get("accounts") or [])]
     elif sel.get("account") and sel.get("account") != "env":
         pick = [x for x in accs if x["id"] == sel["account"]]
     else:

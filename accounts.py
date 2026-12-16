@@ -23,7 +23,7 @@ ENV_ID = "env"
 MAX_ACCOUNTS = 20
 SECRET_FIELDS = ("password", "bearer_token", "client_secret", "envio_password")
 TEXT_FIELDS = ("name", "account_no", "customer_no", "username", "client_id", "cost_center_code", "envio_username")
-MODES = ("cost_center", "account", "all")
+MODES = ("cost_center", "account", "all", "custom")
 CC_CACHE_SECONDS = 20  # short: a cost centre made at TCS must show up at once (it was 600 s and hid new ones)
 
 _lock = threading.Lock()
@@ -217,7 +217,13 @@ def register(flask_app, A):
             d["accounts"] = [x for x in d["accounts"] if x["id"] != aid]
             if len(d["accounts"]) == n:
                 return jsonify({"ok": False, "error": "no such account"}), 404
-            if d["selection"].get("account") == aid:
+            sl = d["selection"]
+            if sl.get("mode") == "custom" and aid in (sl.get("accounts") or []):
+                sl["accounts"] = [x for x in sl["accounts"] if x != aid]
+                (sl.get("cost_centers") or {}).pop(aid, None)
+                if not sl["accounts"]:
+                    d["selection"] = {"mode": "account", "account": ENV_ID, "cost_center": ""}
+            elif sl.get("account") == aid:
                 d["selection"] = {"mode": "account", "account": ENV_ID, "cost_center": ""}
             save(d)
             _cc_cache.pop(aid, None)
@@ -247,7 +253,29 @@ def register(flask_app, A):
             if mode not in MODES:
                 return jsonify({"ok": False, "error": "mode must be one of " + ", ".join(MODES)}), 400
             sel = {"mode": mode, "account": "", "cost_center": ""}
-            if mode != "all":
+            if mode == "custom":
+                # Any set of accounts, and for each one any set of its cost centres (none ticked = all of that account's).
+                ids = []
+                for x in (b.get("accounts") or []):
+                    x = str(x)
+                    if x not in ids:
+                        if not find(x):
+                            return jsonify({"ok": False, "error": "choose existing accounts"}), 400
+                        ids.append(x)
+                if not ids:
+                    return jsonify({"ok": False, "error": "tick at least one account"}), 400
+                ccs = {}
+                for aid, codes in (b.get("cost_centers") or {}).items():
+                    if str(aid) in ids and isinstance(codes, list):
+                        keep = []
+                        for c in codes[:100]:
+                            c = str(c).strip()[:60]
+                            if c and c not in keep:
+                                keep.append(c)
+                        if keep:
+                            ccs[str(aid)] = keep
+                sel["accounts"], sel["cost_centers"] = ids, ccs
+            elif mode != "all":
                 if not find(str(b.get("account", ""))):
                     return jsonify({"ok": False, "error": "choose an existing account"}), 400
                 sel["account"] = str(b["account"])
