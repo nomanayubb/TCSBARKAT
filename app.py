@@ -2642,7 +2642,15 @@ def _envio_refresh(ctx=None):
     try:
         ledger = _envio_post("/Report/CustomerLedgerDetailPopup", {"AccountNo": acct}, ctx)
         if not isinstance(ledger, list):
-            raise RuntimeError("unexpected ledger answer")
+            # A new account with no invoice yet: the portal answers {"success": false, "Data": null} and says
+            # "No Payment Period Available." That is an empty ledger, not a failure. Anything else still fails,
+            # and it never replaces a ledger that was read before.
+            empty = (isinstance(ledger, dict) and ledger.get("Data") is None and not data["ledger"]
+                     and "No Payment Period" in str(_envio_periods(acct, ctx).get("Message")))
+            if not empty:
+                raise RuntimeError("unexpected ledger answer")
+            data.update(ledger=[], lines=[], at=time.time(), error="")
+            return
         lines = []
         weeks = [w["ID"] for w in ((_envio_periods(acct, ctx).get("PaymentPeriod")) or [])]
         # the invoice list can show a week before the portal's period drop-down lists it: ask for that week's lines anyway
