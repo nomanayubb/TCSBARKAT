@@ -54,5 +54,5 @@ The app code is not changed. Same settings, same pages, same tables. Only the pl
 - Keep **one gunicorn worker** (as in the `Dockerfile`): the app keeps its caches and background loops in memory.
 - The VPS never sleeps, so the keep-alive job and the 38 s cold start are gone.
 - Ports 80 and 443 are already open for the shops. Port 8000 is bound to `127.0.0.1` only, so it is not reachable from outside.
-- The shop admin (same server) reaches this app at `http://127.0.0.1:8000` : set `TCS_SERVICE_URL=http://127.0.0.1:8000` (and `TCS_SERVICE_KEY`) in the shop repo's `apps/api/.env`.
+- The shop admin reaches this app at its public address (the admin page also shows the report inside the page in the browser, so the address must work from outside): set `TCS_SERVICE_URL=https://tcs.averixa.pk` (and `TCS_SERVICE_KEY`) in the shop repo's `apps/api/.env`.
 - Moving changes no TCS setting: `TCS_ENV` and the account values must be copied exactly as they are on Render.
