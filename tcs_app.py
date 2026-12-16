@@ -98,7 +98,7 @@ def register(flask_app, A):
             if p.get("order"):
                 out.setdefault(str(p["order"]).strip(), str(p.get("cn") or ""))
         for b in bookings():
-            out[str(b["ref"])] = str(b["cn"])
+            out[str(b["ref"])] = str(b["cn"]) or "unknown - check Envio"
         return out
 
     # ---------- data ----------
@@ -131,7 +131,7 @@ def register(flask_app, A):
         rows = list(hit[1])
         have = {str(r["cn"]) for r in rows}
         for b in reversed(bookings()):
-            if b["account"] == a["id"] and str(b["cn"]) not in have:
+            if b["account"] == a["id"] and b["cn"] and str(b["cn"]) not in have:
                 rows.insert(0, {"cn": b["cn"], "booked": b["at"][:10], "order": b["ref"], "city": b["city"],
                                 "status": "Booked", "cod": b["cod"], "cost_center": b["cost_center"], "product": b["content"]})
         return jsonify({"ok": True, "rows": rows})
@@ -242,9 +242,19 @@ def register(flask_app, A):
                     resp = A.requests.post(f"{A._tcs_base('connect')}/ecom/api/booking/create",
                                            headers={"Authorization": f"Bearer {bearer}"},
                                            json=payload(a, cc, d, ecom), timeout=(10, 30))
+                    A.log.info("Booking answer for %s: %s %s", ref, resp.status_code, resp.text[:600])
                     data = resp.json()
-                    cn = str(data.get("consignmentNo") or "")
-                    if not (data.get("status") is True and cn):
+                    low = {str(k).lower(): v for k, v in data.items()}
+                    cn = str(low.get("consignmentno") or low.get("cnno") or low.get("cn") or "").strip()
+                    ok = str(low.get("status")).lower() == "true" or str(low.get("message")).upper() == "SUCCESS"
+                    if ok and not cn:
+                        # TCS says yes but gives no number: keep the order blocked so it cannot be booked twice
+                        remember({"ref": ref, "cn": "", "account": a["id"], "cost_center": cc["name"], "city": d["city"],
+                                  "cod": d["cod"], "content": d["content"], "at": datetime.now().isoformat(timespec="seconds")})
+                        results.append({"ref": ref, "ok": False,
+                                        "error": "TCS answered SUCCESS but sent no CN number. Check Envio before booking again."})
+                        continue
+                    if not (ok and cn):
                         errors = "; ".join(str(e.get("errorname", "")) for e in (data.get("error") or []) if isinstance(e, dict))
                         raise ValueError(f"TCS refused: {errors or data.get('message') or resp.status_code}")
                 except ValueError as e:
